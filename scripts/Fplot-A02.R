@@ -1,0 +1,711 @@
+# =============================================================================
+# Fplot-A02: 分组柱状图 v0.2
+#
+# 基于 Fplot-B02-分组箱线图_v0.5 + Fplot-A01-简单柱状图_v0.4 架构
+#
+# v0.2 变更 (vs v0.1):
+#   1. 双因素统计: Two-way ANOVA / Scheirer-Ray-Hare + 交互效应检测
+#   2. 简单主效应: 交互显著时按分面水平独立做单因素检验+标注
+#   3. 按分面独立标注: 每个分面有独立的 bracket/CLD 标注
+#   4. 双因素诊断报告: format_two_way_log() 完整输出
+#
+# 规格参数:
+#   柱体: 按内分组 (group_col) 着色, 1/2pt黑色边框
+#   分面: 按外分组 (x_col) 横向分面 (facet_grid), 相邻分面无边距重叠
+#   误差棒: 均值±SE (默认), 1/4pt, 宽度=柱体宽度一半
+#   散点: 统一灰色 (#999999), 空心圆 (shape=1)
+#   显著性标注: 智能选择模式 (2-3组→bracket, ≥4组→CLD)
+#   CLD字母: 按分面内误差棒上端统一对齐, 每个分面独立字母
+#   Bracket字号: 与CLD一致 (stat_textsize / .pt)
+#   对照组优先排序: con/control/CK/WT/wildtype 等自动排最左
+#   默认图宽: 12 cm (分面需要更多空间)
+#   默认图高: 6.6 cm (2.60 inch)
+#   Y轴: 从0开始 (expand=0底部), 上限不小于数据最大值的120%
+#   X轴: 对齐纵坐标0 (scale_y_continuous expand底部=0 + coord_cartesian)
+#   配色: 自动识别OE/CR/WT, 遵循全局规范
+#   图例: 无边框 (theme_F v1.1: legend.key color=NA)
+#
+# 数据格式 (长格式):
+#   x_col     — 外分组列 (分面变量, 如 Treatment)
+#   y_col     — 数值列 (如 Height)
+#   group_col — 内分组列 (着色/并排变量, 如 Genotype)
+#
+# 调用方式:
+#   source("config/global_settings.R")
+#   source("scripts/stat_utils.R")
+#   source("scripts/Fplot-A02.R")
+#   plot_grouped_barplot(data = df, x_col = "Treatment",
+#                        y_col = "Height", group_col = "Genotype")
+# =============================================================================
+
+# ---- 依赖包 ----
+suppressPackageStartupMessages({
+  library(ggplot2)
+  library(dplyr)
+  library(tidyr)
+  library(ggsignif)
+  library(car)
+  library(rstatix)
+  if (requireNamespace("multcompView", quietly = TRUE)) library(multcompView)
+  if (requireNamespace("FSA", quietly = TRUE)) library(FSA)
+})
+
+# ---- 常量: 默认图尺寸 12×6.6 cm ----
+DEFAULT_WIDTH_CM  <- 12
+DEFAULT_HEIGHT_CM <- 6.6
+DEFAULT_WIDTH_IN  <- DEFAULT_WIDTH_CM / 2.54   # ≈ 4.72 inch
+DEFAULT_HEIGHT_IN <- DEFAULT_HEIGHT_CM / 2.54   # ≈ 2.60 inch
+
+# ---- 常量: Y轴上限保底比例 ----
+Y_UPPER_FLOOR_RATIO <- 1.2
+
+# ---- 常量: 对照组关键词 (不区分大小写, 自动排最左) ----
+CONTROL_KEYWORDS <- c("con", "control", "ck", "wt", "wildtype", "wild type", "wild-type")
+
+# ---- 辅助函数: 对照组优先排序 ----
+sort_control_first <- function(levels_vec) {
+  if (length(levels_vec) <= 1) return(levels_vec)
+  is_control <- tolower(levels_vec) %in% CONTROL_KEYWORDS
+  controls   <- levels_vec[is_control]
+  others     <- levels_vec[!is_control]
+  c(controls, others)
+}
+
+plot_grouped_barplot <- function(
+    data,
+    x_col,
+    y_col,
+    group_col,
+    # ---- 柱体样式 ----
+    bar_width       = 0.6,        # 单根柱体宽度
+    bar_color       = "black",    # 柱体边框色
+    bar_linewidth   = 0.5,        # 柱体边框粗细 (1/2pt)
+    dodge_width     = 0.8,        # 并排宽度 (dodge), > bar_width 则柱间有间隙
+    # ---- 内分组颜色 ----
+    group_colors    = NULL,       # 手动指定颜色向量 (命名), 默认自动分配
+    # ---- 误差棒样式 ----
+    errorbar_type   = "se",       # "se" | "sd" | "ci95"
+    errorbar_linewidth = 0.25,    # 误差棒线粗 1/4pt
+    errorbar_cap_width = 0.3,     # 误差帽宽度 (相对于单柱体)
+    # ---- 散点样式 ----
+    add_points      = TRUE,       # 是否叠加散点
+    point_shape     = 1,          # 空心圆
+    point_size      = 1,
+    point_color     = "#999999",  # 散点统一灰色
+    point_linewidth = 0.25,       # 散点边框 1/4pt
+    point_jitter    = 0.15,       # 散点水平抖动宽度
+    # ---- 统计 ----
+    add_stats       = TRUE,
+    stat_method     = "auto",     # v0.2: "auto" 使用双因素分析
+    comparisons     = "auto",
+    ref_group       = NULL,
+    paired          = FALSE,
+    p_adjust        = P_ADJUST_METHOD,
+    stat_label      = "asterisk",
+    stat_style      = "auto",     # "auto" | "bracket" | "cld" | "none"
+    stat_textsize   = 8,
+    stat_linewidth  = 0.25,
+    stat_tip_len    = 0.01,
+    stat_step_increase = 0.06,
+    # ---- CLD 标注样式 ----
+    cld_vjust       = -0.5,
+    cld_fontface    = "italic",
+    # ---- 总体检验 p 值标注 ----
+    show_overall_p  = TRUE,
+    # ---- 坐标轴 ----
+    x_label         = NULL,       # X轴标签 (分面变量名)
+    y_label         = NULL,       # Y轴标签
+    ylim            = NULL,
+    y_upper_floor   = Y_UPPER_FLOOR_RATIO,
+    x_group_order   = NULL,       # 外分组 (分面) 顺序
+    inner_group_order = NULL,     # 内分组 (着色) 顺序
+    # ---- 分面样式 ----
+    facet_scales    = "free_x",   # "free_x" | "fixed"
+    facet_space     = "free_x",   # "free_x" | "fixed"
+    # ---- 数值标注 ----
+    show_value      = FALSE,      # 在柱体上方显示均值
+    value_digits    = 2,          # 均值保留小数位
+    value_size      = 6,          # 数值标注字号
+    # ---- 输出 ----
+    width           = DEFAULT_WIDTH_IN,   # 默认12cm
+    height          = DEFAULT_HEIGHT_IN,  # 默认6.6cm
+    dpi             = OUTPUT_DPI,
+    output_name     = "grouped_barplot",
+    output_dir      = NULL,
+    output_stat_table = TRUE,
+    output_assumption_log = TRUE,
+    # ---- 其他 ----
+    title           = NULL,
+    show_n          = FALSE,
+    ...
+) {
+
+  # ===========================================================================
+  # 0. 路径与输出目录
+  # ===========================================================================
+  root_dir <- tryCatch({
+    if (exists("FPLOT_ROOT", envir = .GlobalEnv)) {
+      get("FPLOT_ROOT", envir = .GlobalEnv)
+    } else {
+      src <- sys.frame(1)$ofile
+      if (!is.null(src)) {
+        dirname(dirname(src))
+      } else {
+        cwd <- normalizePath(".")
+        if (file.exists(file.path(cwd, "config", "global_settings.R"))) cwd
+        else getwd()
+      }
+    }
+  }, error = function(e) getwd())
+
+  if (is.null(output_dir)) {
+    timestamp <- format(Sys.time(), "%Y%m%d_%H%M%S")
+    output_dir <- file.path(root_dir, "output", paste0("grouped_barplot_", timestamp))
+  }
+  if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+
+  # ===========================================================================
+  # 1. 数据校验
+  # ===========================================================================
+  if (!is.data.frame(data)) stop("data 必须为数据框")
+  if (!x_col %in% names(data)) stop(paste("列", x_col, "不存在"))
+  if (!y_col %in% names(data)) stop(paste("列", y_col, "不存在"))
+  if (!group_col %in% names(data)) stop(paste("列", group_col, "不存在"))
+
+  data[[x_col]] <- as.factor(data[[x_col]])
+  data[[y_col]] <- as.numeric(data[[y_col]])
+  data[[group_col]] <- as.factor(data[[group_col]])
+
+  # 去除 NA
+  data <- data[!is.na(data[[y_col]]) & !is.na(data[[x_col]]) & !is.na(data[[group_col]]), ]
+
+  # 外分组 (分面) 顺序: 对照组优先, 其余按字母序
+  if (!is.null(x_group_order)) {
+    data[[x_col]] <- factor(data[[x_col]], levels = x_group_order)
+  } else {
+    auto_x_order <- sort(unique(as.character(data[[x_col]])))
+    data[[x_col]] <- factor(data[[x_col]], levels = sort_control_first(auto_x_order))
+  }
+
+  # 内分组 (着色) 顺序: 对照组优先, 其余按字母序
+  if (!is.null(inner_group_order)) {
+    data[[group_col]] <- factor(data[[group_col]], levels = inner_group_order)
+  } else {
+    auto_inner_order <- sort(unique(as.character(data[[group_col]])))
+    data[[group_col]] <- factor(data[[group_col]], levels = sort_control_first(auto_inner_order))
+  }
+
+  x_groups <- levels(data[[x_col]])
+  inner_groups <- levels(data[[group_col]])
+  n_x_groups <- length(x_groups)
+  n_inner <- length(inner_groups)
+
+  if (n_x_groups < 2) warning("外分组数 < 2, 分面可能无意义")
+  if (n_inner < 2) warning("内分组数 < 2, 着色分组可能无意义")
+
+  # 轴标签
+  if (is.null(x_label)) x_label <- x_col
+  if (is.null(y_label)) y_label <- y_col
+
+  # ===========================================================================
+  # 2. 内分组颜色
+  # ===========================================================================
+  if (is.null(group_colors)) {
+    group_colors <- assign_group_colors(inner_groups)
+  }
+  if (is.null(names(group_colors))) names(group_colors) <- inner_groups
+
+  # ===========================================================================
+  # 3. 汇总统计 (均值 + 误差棒, 按分面×内分组)
+  # ===========================================================================
+  summary_df <- data %>%
+    group_by(!!sym(x_col), !!sym(group_col)) %>%
+    summarise(
+      y_mean  = mean(!!sym(y_col), na.rm = TRUE),
+      y_sd    = sd(!!sym(y_col), na.rm = TRUE),
+      y_se    = sd(!!sym(y_col), na.rm = TRUE) / sqrt(n()),
+      y_n     = n(),
+      .groups = "drop"
+    )
+
+  # 95% CI
+  summary_df$y_ci95 <- qt(0.975, df = summary_df$y_n - 1) * summary_df$y_se
+
+  # 选择误差棒
+  summary_df$y_err <- switch(errorbar_type,
+    "se"   = summary_df$y_se,
+    "sd"   = summary_df$y_sd,
+    "ci95" = summary_df$y_ci95,
+    summary_df$y_se  # 默认 SE
+  )
+
+  # 确保 factor 水平完整
+  summary_df[[x_col]]     <- factor(summary_df[[x_col]], levels = x_groups)
+  summary_df[[group_col]] <- factor(summary_df[[group_col]], levels = inner_groups)
+
+  # ===========================================================================
+  # 4. 绘制分组柱状图
+  # ===========================================================================
+  # Dodge 位置
+  pos_dodge   <- position_dodge(width = dodge_width)
+  pos_dodge2  <- position_dodge(width = dodge_width)  # 误差棒单独 dodge
+
+  p <- ggplot(summary_df, aes(x = !!sym(group_col), y = y_mean, fill = !!sym(group_col)))
+
+  # 柱体 (并排)
+  p <- p + geom_col(
+    position = pos_dodge,
+    width    = bar_width,
+    color    = bar_color,
+    linewidth = bar_linewidth       # 1/2pt
+  ) + scale_fill_manual(values = group_colors)
+
+  # 误差棒 (跟随 dodge)
+  p <- p + geom_errorbar(
+    aes(ymin = y_mean - y_err, ymax = y_mean + y_err),
+    position  = pos_dodge2,
+    width     = bar_width * errorbar_cap_width,
+    linewidth = errorbar_linewidth,  # 1/4pt
+    color     = "black"
+  )
+
+  # ----- 分面 -----
+  p <- p + facet_grid(
+    cols = vars(!!sym(x_col)),
+    scales = facet_scales,
+    space  = facet_space
+  )
+
+  # ===========================================================================
+  # 5. 叠加散点 (统一灰色, dodge 对齐)
+  # ===========================================================================
+  if (add_points) {
+    p <- p + geom_jitter(
+      data     = data,
+      aes(x = !!sym(group_col), y = !!sym(y_col)),
+      position = position_jitterdodge(
+        dodge.width = dodge_width,
+        jitter.width = point_jitter,
+        jitter.height = 0,
+        seed = 42
+      ),
+      shape       = point_shape,
+      color       = point_color,
+      size        = point_size,
+      stroke      = point_linewidth,
+      alpha       = 0.7,
+      show.legend = FALSE
+    )
+  }
+
+  # ===========================================================================
+  # 6. 数值标注
+  # ===========================================================================
+  if (show_value) {
+    summary_df$value_label <- sprintf(paste0("%.", value_digits, "f"), summary_df$y_mean)
+    p <- p + geom_text(
+      data     = summary_df,
+      aes(x = !!sym(group_col), y = y_mean + y_err, label = value_label),
+      position = pos_dodge,
+      vjust    = -0.8,
+      size     = value_size / .pt,
+      color    = "black",
+      family   = "Arial",
+      show.legend = FALSE
+    )
+  }
+
+  # ===========================================================================
+  # 7. 双因素统计 + 按分面独立标注
+  # ===========================================================================
+  two_way_result <- NULL
+  chosen_style <- "none"
+
+  if (add_stats && n_inner >= 2) {
+
+    # ----- 7a. 双因素分析 -----
+    two_way_result <- auto_two_way_test(
+      data, y_col, x_col, group_col,
+      p_adjust = p_adjust
+    )
+
+    # 选择标注风格
+    if (stat_style == "auto") {
+      if (n_inner <= 3) {
+        chosen_style <- "bracket"
+      } else {
+        chosen_style <- "cld"
+      }
+    } else {
+      chosen_style <- stat_style
+    }
+
+    # ----- 7b. 交互显著 → 按分面独立标注 (统一用 CLD) -----
+    if (two_way_result$interaction_significant) {
+
+      se <- two_way_result$simple_effects
+
+      # 交互显著时, 不论 n_inner, 统一用 CLD (每个分面独立字母)
+      # 原因: bracket 与 facet_grid 不兼容 (ggsignif 无法按分面区分标注)
+      chosen_style <- "cld"
+
+      # 按分面逐个生成 CLD 字母
+      cld_all_df <- data.frame()
+
+      for (lv in names(se)) {
+        if (is.null(se[[lv]])) next
+        se_df <- se[[lv]]
+        pair_df <- se_df[se_df$group1 != "All", , drop = FALSE]
+        if (nrow(pair_df) == 0) next
+
+        # 为该分面生成独立 CLD
+        cld_result <- generate_cld_from_pairs(pair_df, inner_groups)
+        if (is.null(cld_result)) next
+
+        cld_df <- data.frame(
+          inner_group = inner_groups,
+          x_group = lv,
+          letter = sapply(inner_groups, function(g) cld_result[g]),
+          stringsAsFactors = FALSE
+        )
+        names(cld_df)[1] <- group_col
+        names(cld_df)[2] <- x_col
+        cld_all_df <- rbind(cld_all_df, cld_df)
+      }
+
+      if (nrow(cld_all_df) > 0) {
+        cld_all_df[[group_col]] <- factor(cld_all_df[[group_col]], levels = inner_groups)
+        cld_all_df[[x_col]]     <- factor(cld_all_df[[x_col]], levels = x_groups)
+
+        # 位置: 误差棒顶端
+        cld_pos_df <- summary_df %>%
+          select(!!sym(x_col), !!sym(group_col), y_mean, y_err) %>%
+          mutate(y_pos = y_mean + y_err) %>%
+          select(!!sym(x_col), !!sym(group_col), y_pos)
+
+        cld_all_df <- cld_all_df %>%
+          left_join(cld_pos_df, by = setNames(c(x_col, group_col), c(x_col, group_col)))
+
+        na_rows <- is.na(cld_all_df$y_pos)
+        if (any(na_rows)) {
+          warning(paste0("CLD位置缺失 (", sum(na_rows), " 个)"))
+          cld_all_df <- cld_all_df[!na_rows, ]
+        }
+
+        p <- p + geom_text(
+          data     = cld_all_df,
+          aes(x = !!sym(group_col), y = y_pos, label = letter),
+          vjust    = cld_vjust,
+          size     = stat_textsize / .pt,
+          fontface = cld_fontface,
+          color    = "black",
+          show.legend = FALSE
+        )
+      }
+
+    } else {
+      # ----- 7c. 交互不显著 → 只标注主效应 -----
+      # 退回到单因素标注 (所有分面共享同一组标注)
+      stat_result_full <- auto_stat_test(
+        data, y_col, group_col,
+        paired = paired,
+        comparisons = comparisons,
+        ref_group = ref_group,
+        p_adjust = p_adjust
+      )
+
+      if (chosen_style == "bracket") {
+        comp_list <- build_comparisons(stat_result_full, inner_groups, comparisons, ref_group)
+        if (length(comp_list$pair_list) > 0) {
+          p <- p + ggsignif::geom_signif(
+            comparisons   = comp_list$pair_list,
+            annotations   = comp_list$labels,
+            tip_length    = stat_tip_len,
+            step_increase = stat_step_increase,
+            textsize      = stat_textsize / .pt,
+            size          = stat_linewidth,
+            color         = "black",
+            vjust         = 0.3
+          )
+        }
+      }
+
+      if (chosen_style == "cld") {
+        cld_result <- generate_cld(stat_result_full, inner_groups, p_adjust)
+        if (!is.null(cld_result)) {
+          cld_pos_df <- summary_df %>%
+            select(!!sym(x_col), !!sym(group_col), y_mean, y_err) %>%
+            mutate(y_pos = y_mean + y_err) %>%
+            select(!!sym(x_col), !!sym(group_col), y_pos)
+
+          cld_df <- expand.grid(
+            inner_group = inner_groups,
+            x_group = x_groups,
+            stringsAsFactors = FALSE
+          )
+          names(cld_df)[1] <- group_col
+          names(cld_df)[2] <- x_col
+          cld_df$letter <- cld_result[cld_df[[group_col]]]
+          cld_df[[group_col]] <- factor(cld_df[[group_col]], levels = inner_groups)
+          cld_df[[x_col]]     <- factor(cld_df[[x_col]], levels = x_groups)
+
+          cld_df <- cld_df %>%
+            left_join(cld_pos_df, by = setNames(c(x_col, group_col), c(x_col, group_col)))
+
+          na_rows <- is.na(cld_df$y_pos)
+          if (any(na_rows)) {
+            warning(paste0("CLD位置缺失 (", sum(na_rows), " 个)"))
+            cld_df <- cld_df[!na_rows, ]
+          }
+
+          p <- p + geom_text(
+            data     = cld_df,
+            aes(x = !!sym(group_col), y = y_pos, label = letter),
+            vjust    = cld_vjust,
+            size     = stat_textsize / .pt,
+            fontface = cld_fontface,
+            color    = "black",
+            show.legend = FALSE
+          )
+        }
+      }
+    }
+
+    # ----- 总体检验 p 值 (双因素) -----
+    if (show_overall_p && !is.null(two_way_result)) {
+      tw <- two_way_result$two_way_results
+      method_label <- if (two_way_result$method_used == "two_way_anova") {
+        "Two-way ANOVA"
+      } else {
+        "Scheirer-Ray-Hare"
+      }
+
+      # 交互效应 p 值
+      interaction_row <- tw[grepl(":", tw$effect), ]
+      if (nrow(interaction_row) > 0) {
+        p_val <- interaction_row$p_value[1]
+        p_text <- format_p_label(p_val, style = "numeric")
+        int_label <- paste0(method_label, " Interaction P", p_text)
+        p <- p + annotate(
+          "text", x = n_inner, y = Inf,
+          label = int_label, hjust = 1, vjust = 2,
+          size = stat_textsize / .pt, fontface = "plain", color = "black"
+        )
+      }
+    }
+  }
+
+  # ===========================================================================
+  # 8. 主题与标签
+  # ===========================================================================
+  p <- p + theme_F() +
+    theme(
+      panel.spacing = unit(0, "pt")    # 相邻分面无边距, 边框重叠
+    ) +
+    labs(x = x_label, y = y_label, title = title, fill = group_col)
+
+  # ---- Y 轴范围: 强制从0开始 ----
+  data_y_max <- max(data[[y_col]], na.rm = TRUE)
+  y_upper_floor_val <- data_y_max * y_upper_floor
+
+  if (!is.null(ylim)) {
+    if (ylim[2] < y_upper_floor_val) {
+      warning(sprintf(
+        "ylim[2]=%.2f 小于数据最大值×%.0f%%=%.2f, 已自动调整上限",
+        ylim[2], y_upper_floor * 100, y_upper_floor_val
+      ))
+      ylim[2] <- y_upper_floor_val
+    }
+    if (ylim[1] > 0) ylim[1] <- 0
+    p <- p + scale_y_continuous(expand = expansion(mult = c(0, 0.05)),
+                                oob = scales::oob_keep) +
+            coord_cartesian(ylim = ylim)
+  } else {
+    p <- p + scale_y_continuous(expand = expansion(mult = c(0, 0.05)),
+                                oob = scales::oob_keep) +
+            coord_cartesian(ylim = c(0, y_upper_floor_val))
+  }
+
+  # ===========================================================================
+  # 9. 输出
+  # ===========================================================================
+  save_plot_F(p, output_name, output_dir, width = width, height = height, dpi = dpi)
+
+  if (output_stat_table && !is.null(two_way_result)) {
+    # 双因素结果表
+    write.table(two_way_result$two_way_results,
+                file.path(output_dir, paste0(output_name, "_two_way.tsv")),
+                sep = "\t", row.names = FALSE, quote = FALSE)
+    cat("  Saved:", paste0(output_name, "_two_way.tsv"), "\n")
+
+    # 简单主效应表
+    if (!is.null(two_way_result$simple_effects)) {
+      se_all <- do.call(rbind, two_way_result$simple_effects)
+      write.table(se_all,
+                  file.path(output_dir, paste0(output_name, "_simple_effects.tsv")),
+                  sep = "\t", row.names = FALSE, quote = FALSE)
+      cat("  Saved:", paste0(output_name, "_simple_effects.tsv"), "\n")
+    }
+
+    # CLD 表 (交互显著时按分面)
+    if (two_way_result$interaction_significant && chosen_style == "cld") {
+      se <- two_way_result$simple_effects
+      cld_all_out <- data.frame()
+      for (lv in names(se)) {
+        if (is.null(se[[lv]])) next
+        pair_df <- se[[lv]][se[[lv]]$group1 != "All", , drop = FALSE]
+        if (nrow(pair_df) == 0) next
+        cld_result <- generate_cld_from_pairs(pair_df, inner_groups)
+        if (!is.null(cld_result)) {
+          cld_out <- data.frame(
+            facet = lv,
+            group = inner_groups,
+            CLD = sapply(inner_groups, function(g) cld_result[g]),
+            stringsAsFactors = FALSE
+          )
+          cld_all_out <- rbind(cld_all_out, cld_out)
+        }
+      }
+      if (nrow(cld_all_out) > 0) {
+        write.table(cld_all_out, file.path(output_dir, paste0(output_name, "_cld.tsv")),
+                    sep = "\t", row.names = FALSE, quote = FALSE)
+        cat("  Saved:", paste0(output_name, "_cld.tsv"), "\n")
+      }
+    }
+  }
+
+  # 汇总表 (均值±误差)
+  write.table(summary_df, file.path(output_dir, paste0(output_name, "_summary.tsv")),
+              sep = "\t", row.names = FALSE, quote = FALSE)
+  cat("  Saved:", paste0(output_name, "_summary.tsv"), "\n")
+
+  if (output_assumption_log && !is.null(two_way_result)) {
+    log_text <- format_two_way_log(two_way_result, y_col, x_col, group_col)
+    log_text <- paste0(log_text, "\n\n[标注模式] ", chosen_style,
+                       "\n[误差棒] ", toupper(errorbar_type),
+                       "\n[图尺寸] ", DEFAULT_WIDTH_CM, "×", DEFAULT_HEIGHT_CM, " cm",
+                       "\n[柱体边框] ", bar_linewidth, "pt (1/2pt)",
+                       "\n[Y轴] 从0开始 (coord_cartesian)",
+                       "\n[Y轴上限保底] data_max × ", y_upper_floor,
+                       " = ", sprintf("%.2f", y_upper_floor_val))
+    writeLines(log_text, file.path(output_dir, paste0(output_name, "_assumptions.txt")))
+    cat("  Saved:", paste0(output_name, "_assumptions.txt"), "\n")
+  }
+
+  write.table(data, file.path(output_dir, paste0(output_name, "_data.tsv")),
+              sep = "\t", row.names = FALSE, quote = FALSE)
+  cat("  Saved:", paste0(output_name, "_data.tsv"), "\n")
+
+  # 控制台摘要
+  if (!is.null(two_way_result)) {
+    cat("\n--- 双因素统计摘要 ---\n")
+    cat("方法:", two_way_result$method_used, "\n")
+    cat("交互显著:", if (two_way_result$interaction_significant) "是 ✓" else "否", "\n")
+    print(two_way_result$two_way_results[, c("effect", "p_value", "significance")])
+    if (!is.null(two_way_result$simple_effects)) {
+      cat("\n--- 简单主效应 ---\n")
+      for (lv in names(two_way_result$simple_effects)) {
+        if (is.null(two_way_result$simple_effects[[lv]])) next
+        cat(paste0("\n  [", x_col, " = ", lv, "]\n"))
+        se_df <- two_way_result$simple_effects[[lv]]
+        print(se_df[, c("test", "group1", "group2", "p_adjusted", "significance")])
+      }
+    }
+  }
+
+  cat(sprintf("\n[图尺寸] %.1f×%.1f cm (%.2f×%.2f inch)\n",
+              DEFAULT_WIDTH_CM, DEFAULT_HEIGHT_CM, DEFAULT_WIDTH_IN, DEFAULT_HEIGHT_IN))
+  cat(sprintf("[外分组] %s (%d 组): %s\n", x_col, n_x_groups, paste(x_groups, collapse=", ")))
+  cat(sprintf("[内分组] %s (%d 组): %s\n", group_col, n_inner, paste(inner_groups, collapse=", ")))
+  cat(sprintf("[误差棒] %s\n", toupper(errorbar_type)))
+  cat(sprintf("[Y轴上限] data_max=%.2f, 保底=%.2f (×%.1f)\n",
+              data_y_max, y_upper_floor_val, y_upper_floor))
+  cat("Fplot-A02 分组柱状图 v0.2 完成 ✓\n")
+
+  invisible(p)
+}
+
+
+# =============================================================================
+# 辅助函数: 从配对比较结果生成 CLD 字母 (用于按分面独立生成)
+# =============================================================================
+generate_cld_from_pairs <- function(pair_df, groups) {
+  if (!requireNamespace("multcompView", quietly = TRUE)) {
+    warning("multcompView 包未安装, 无法生成 CLD 字母标注")
+    return(NULL)
+  }
+
+  if (nrow(pair_df) == 0) return(NULL)
+
+  n <- length(groups)
+  p_mat <- matrix(1, nrow = n, ncol = n,
+                  dimnames = list(groups, groups))
+
+  for (i in 1:nrow(pair_df)) {
+    g1 <- as.character(pair_df$group1[i])
+    g2 <- as.character(pair_df$group2[i])
+    p_val <- pair_df$p_adjusted[i]
+    if (is.na(p_val)) p_val <- pair_df$p_value[i]
+    if (!is.na(p_val)) {
+      if (g1 %in% groups && g2 %in% groups) {
+        p_mat[g1, g2] <- p_val
+        p_mat[g2, g1] <- p_val
+      }
+    }
+  }
+  diag(p_mat) <- 1
+
+  cld_letters <- multcompView::multcompLetters(p_mat, compare = "<",
+                                                threshold = ALPHA_LEVEL,
+                                                Letters = c(letters, LETTERS),
+                                                reversed = FALSE)
+
+  return(cld_letters$Letters)
+}
+
+
+# =============================================================================
+# 辅助函数: 构建 ggsignif 比较列表
+# =============================================================================
+build_comparisons <- function(stat_result, groups, comparisons, ref_group) {
+  stat_df <- stat_result$stat_results
+  pair_df <- stat_df[stat_df$group1 != "All" & stat_df$group2 != "All", , drop = FALSE]
+
+  if (comparisons == "auto" || comparisons == "all_pairs") {
+    pair_list <- lapply(1:nrow(pair_df), function(i) {
+      c(as.character(pair_df$group1[i]), as.character(pair_df$group2[i]))
+    })
+    labels <- pair_df$significance
+  } else if (comparisons == "vs_ref") {
+    ref <- if (is.null(ref_group)) groups[1] else ref_group
+    others <- setdiff(groups, ref)
+    pair_list <- lapply(others, function(g) c(ref, g))
+    labels <- sapply(pair_list, function(pair) {
+      idx <- which(pair_df$group1 == pair[1] & pair_df$group2 == pair[2])
+      if (length(idx) == 0) idx <- which(pair_df$group1 == pair[2] & pair_df$group2 == pair[1])
+      if (length(idx) > 0) pair_df$significance[idx[1]] else "ns"
+    })
+  } else if (is.list(comparisons)) {
+    pair_list <- comparisons
+    labels <- sapply(pair_list, function(pair) {
+      idx <- which(
+        (pair_df$group1 == pair[1] & pair_df$group2 == pair[2]) |
+        (pair_df$group1 == pair[2] & pair_df$group2 == pair[1])
+      )
+      if (length(idx) > 0) pair_df$significance[idx[1]] else "ns"
+    })
+  } else {
+    pair_list <- list()
+    labels = character(0)
+  }
+
+  list(pair_list = pair_list, labels = labels)
+}
+
+
+
+# =============================================================================
+# 辅助函数: 不区分分面构建 bracket 数据框 (交互不显著时, 共享标注)
+# (保留但暂未使用, 供后续手动 bracket 方案备用)
+# =============================================================================
+
